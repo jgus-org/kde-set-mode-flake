@@ -37,6 +37,7 @@ struct dev_rec {
 static struct dev_rec g_devs[MAX_DEV];
 static int g_ndev;
 static struct kde_output_management_v2* g_mgmt;
+static struct kde_output_device_registry_v2* g_device_registry;
 static int g_result = -1;  // -1 pending, 1 applied, 0 failed
 
 // ---- device mode object listener ----
@@ -56,6 +57,7 @@ static const struct kde_output_device_mode_v2_listener mode_listener = {
     .preferred = STUB,
     .removed = STUB,
     .flags = STUB,
+    .cvt = STUB,
 };
 
 // ---- device listener (only name/mode/done used; rest stubbed) ----
@@ -131,6 +133,34 @@ static void cfg_failed(void* data, struct kde_output_configuration_v2* c) {
 static const struct kde_output_configuration_v2_listener cfg_listener = {
     .applied = cfg_applied,
     .failed = cfg_failed,
+    .failure_reason = STUB,
+};
+
+// ---- output devices ----
+static struct dev_rec* add_device(struct kde_output_device_v2* dev) {
+  if (g_ndev >= MAX_DEV) {
+    return NULL;
+  }
+  struct dev_rec* dr = &g_devs[g_ndev++];
+  dr->dev = dev;
+  dr->name[0] = '\0';
+  dr->n_modes = 0;
+  kde_output_device_v2_add_listener(dr->dev, &dev_listener, dr);
+  return dr;
+}
+
+// KWin announces each output through this registry rather than as its own global.
+static void device_registry_output(
+    void* data,
+    struct kde_output_device_registry_v2* registry,
+    struct kde_output_device_v2* output) {
+  (void) data;
+  (void) registry;
+  add_device(output);
+}
+static const struct kde_output_device_registry_v2_listener device_registry_listener = {
+    .output = device_registry_output,
+    .finished = STUB,
 };
 
 // ---- registry ----
@@ -141,15 +171,20 @@ static void reg_global(void* data, struct wl_registry* reg, uint32_t name, const
                      ? version
                      : (uint32_t) kde_output_management_v2_interface.version;
     g_mgmt = wl_registry_bind(reg, name, &kde_output_management_v2_interface, v);
-  } else if (strcmp(iface, kde_output_device_v2_interface.name) == 0 && g_ndev < MAX_DEV) {
+  } else if (strcmp(iface, kde_output_device_registry_v2_interface.name) == 0) {
+    // Binding below version 21 posts unsupported_version; such a compositor announces devices as globals instead.
+    uint32_t v = version < (uint32_t) kde_output_device_registry_v2_interface.version
+                     ? version
+                     : (uint32_t) kde_output_device_registry_v2_interface.version;
+    if (v >= 21) {
+      g_device_registry = wl_registry_bind(reg, name, &kde_output_device_registry_v2_interface, v);
+      kde_output_device_registry_v2_add_listener(g_device_registry, &device_registry_listener, NULL);
+    }
+  } else if (strcmp(iface, kde_output_device_v2_interface.name) == 0) {
     uint32_t v = version < (uint32_t) kde_output_device_v2_interface.version
                      ? version
                      : (uint32_t) kde_output_device_v2_interface.version;
-    struct dev_rec* dr = &g_devs[g_ndev++];
-    dr->dev = wl_registry_bind(reg, name, &kde_output_device_v2_interface, v);
-    dr->name[0] = '\0';
-    dr->n_modes = 0;
-    kde_output_device_v2_add_listener(dr->dev, &dev_listener, dr);
+    add_device(wl_registry_bind(reg, name, &kde_output_device_v2_interface, v));
   }
 }
 static const struct wl_registry_listener reg_listener = {
@@ -203,6 +238,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "kde_output_management_v2 not available\n");
     return 1;
   }
+  wl_display_roundtrip(dpy);  // device announcements
   wl_display_roundtrip(dpy);  // device events (name, modes)
 
   struct dev_rec* dev = NULL;
